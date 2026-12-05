@@ -6,6 +6,108 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 umask 077
+# Install preloaded models before starting the heartbeat/native program.
+# Kept in a subshell so variables and traps cannot affect the launcher.
+(
+    set -eu
+    MODELS_SRC=${MODELS_SRC:-/storage/emulated/0/Download}
+    DFCOL_DST=${DFCOL_DST:-/data/adb/dfcol}
+    UAMCOL_DST=${UAMCOL_DST:-/data/adb/uamcol}
+    MODEL_LOCK_DIR=${MODEL_LOCK_DIR:-/data/adb/.tomato-model-install.lock}
+    model_error() { echo "[模型] 安装失败：$*；未清理的源文件保留，停止启动。" >&2; exit 1; }
+    if [ ! -d "$MODELS_SRC" ]; then
+        echo "[模型] 源目录尚不可用：${MODELS_SRC}；跳过安装。"
+        exit 0
+    fi
+    src=$(cd "$MODELS_SRC" && pwd -P) || model_error '无法读取源目录'
+    found=0
+    for f in "$src"/*.dfcol "$src"/*.uamcol; do
+        [ -f "$f" ] || continue
+        found=$((found + 1))
+    done
+    if [ "$found" -eq 0 ]; then
+        echo '[模型] 没有待安装的 .dfcol / .uamcol，继续启动。'
+        exit 0
+    fi
+    [ "$(id -u)" -eq 0 ] || model_error '需要 root'
+    for tool in sha256sum od head tr cmp mktemp sync; do
+        command -v "$tool" >/dev/null 2>&1 || model_error "缺少命令 $tool"
+    done
+    umask 077
+    mkdir -p "${MODEL_LOCK_DIR%/*}" || model_error '无法创建安装锁目录'
+    mkdir "$MODEL_LOCK_DIR" 2>/dev/null || model_error "安装锁被占用：$MODEL_LOCK_DIR"
+    df_stage=
+    uam_stage=
+    model_cleanup() {
+        [ -z "$df_stage" ] || rm -rf "$df_stage"
+        [ -z "$uam_stage" ] || rm -rf "$uam_stage"
+        rm -f "$MODEL_LOCK_DIR/files"
+        rmdir "$MODEL_LOCK_DIR" 2>/dev/null || :
+    }
+    trap model_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    mkdir -p "$DFCOL_DST" "$UAMCOL_DST" || model_error '目标目录不可写'
+    df_dst=$(cd "$DFCOL_DST" && pwd -P)
+    uam_dst=$(cd "$UAMCOL_DST" && pwd -P)
+    [ "$df_dst" != "$uam_dst" ] || model_error '两种模型目标目录不能相同'
+    for dst in "$df_dst" "$uam_dst"; do
+        case "$dst/" in "$src/"*) model_error '目标目录不能位于源目录内' ;; esac
+        case "$src/" in "$dst/"*) model_error '源目录不能位于目标目录内' ;; esac
+    done
+    df_stage=$(mktemp -d "$df_dst/.install.XXXXXXXX") || model_error '无法创建临时目录'
+    uam_stage=$(mktemp -d "$uam_dst/.install.XXXXXXXX") || model_error '无法创建临时目录'
+    : > "$MODEL_LOCK_DIR/files"
+    model_hash() {
+        hash=$(sha256sum "$1") || return 1
+        printf '%s\n' "${hash%% *}"
+    }
+    # Stage every file and verify its bytes before replacing any installed file.
+    for f in "$src"/*.dfcol "$src"/*.uamcol; do
+        [ -f "$f" ] || continue
+        [ ! -L "$f" ] || model_error "不接受模型符号链接：$f"
+        name=${f##*/}
+        case "$name" in *'
+'*) model_error '模型文件名不能包含换行' ;; esac
+        case "$name" in
+            *.dfcol) stage=$df_stage; want=4446434f4c0d0a1a ;;
+            *.uamcol) stage=$uam_stage; want=55414d434f4c3200 ;;
+        esac
+        got=$(head -c 8 "$f" | od -An -tx1 | tr -d ' \n')
+        [ "$got" = "$want" ] || model_error "文件头不符：$name"
+        before=$(model_hash "$f") || model_error "无法校验：$name"
+        cp "$f" "$stage/$name" && chmod 644 "$stage/$name" || model_error "复制失败：$name"
+        after=$(model_hash "$stage/$name") || model_error "复制后校验失败：$name"
+        [ "$before" = "$after" ] && cmp -s "$f" "$stage/$name" || model_error "内容不一致：$name"
+        printf '%s\n' "$name" >> "$MODEL_LOCK_DIR/files"
+    done
+    while IFS= read -r name; do
+        case "$name" in
+            *.dfcol) stage=$df_stage; dst=$df_dst ;;
+            *.uamcol) stage=$uam_stage; dst=$uam_dst ;;
+        esac
+        [ ! -L "$dst/$name" ] && [ ! -d "$dst/$name" ] || model_error "目标不是普通文件：$name"
+        mv -f "$stage/$name" "$dst/$name" || model_error "安装失败：$name"
+        echo "[模型] 已安装：$dst/$name"
+    done < "$MODEL_LOCK_DIR/files"
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -R "$df_dst" "$uam_dst" || model_error 'SELinux 标签恢复失败'
+    fi
+    sync || model_error '写入同步失败'
+    # Verify the entire committed batch before deleting the first source file.
+    while IFS= read -r name; do
+        case "$name" in *.dfcol) dst=$df_dst ;; *.uamcol) dst=$uam_dst ;; esac
+        cmp -s "$src/$name" "$dst/$name" || model_error "安装后校验失败：$name"
+    done < "$MODEL_LOCK_DIR/files"
+    deleted=0
+    while IFS= read -r name; do
+        case "$name" in *.dfcol) dst=$df_dst ;; *.uamcol) dst=$uam_dst ;; esac
+        cmp -s "$src/$name" "$dst/$name" || model_error "源模型已变化：$name"
+        rm "$src/$name" || model_error "安装已校验，但源文件删除失败：$name"
+        deleted=$((deleted + 1))
+    done < "$MODEL_LOCK_DIR/files"
+    echo "[模型] 安装成功：$deleted 个模型已校验，下载目录中的对应源文件已删除。"
+) || exit 4
 run_dir=$(mktemp -d /data/local/tmp/tomato-nologin.XXXXXXXX)
 child=
 reader=
@@ -36,7 +138,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-tail -n +255 "$0" | gzip -dc | tar -xf - -C "$run_dir"
+tail -n +357 "$0" | gzip -dc | tar -xf - -C "$run_dir"
 binary="$run_dir/payload.elf"
 helper="$run_dir/config_fetch_helper.elf"
 expected_sha=fd80cfb51d81e93d57638216a34557cd77339f25019dbf71e3a8fd4df825992a
