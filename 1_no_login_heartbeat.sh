@@ -138,7 +138,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-tail -n +357 "$0" | gzip -dc | tar -xf - -C "$run_dir"
+tail -n +361 "$0" | gzip -dc | tar -xf - -C "$run_dir"
 binary="$run_dir/payload.elf"
 helper="$run_dir/config_fetch_helper.elf"
 expected_sha=71056c7b5e6938be4c08f5ebfe6caaa874caeb3d0c230a147e9d8d1c274ab059
@@ -262,12 +262,19 @@ heartbeat_request() {
                     return 1
                 fi
             fi
-            # Allow transient failures until 300s after the last successful request began.
-            heartbeat_deadline=$((heartbeat_request_started + 300))
+            # Only a successful renewal extends the 30-minute runtime window.
+            heartbeat_deadline=$((heartbeat_request_started + 1800))
             rm -f "$run_dir/heartbeat.headers"
             return 0 ;;
-        000|408|429|500|502|503|504) return 1 ;;
-        *) echo '[!] 登录失败' >&2 ;;
+        *)
+            # Runtime refusals and CDN errors all retry until the lease deadline.
+            # Before startup there is no lease, so report a failed login normally.
+            if [ "$heartbeat_action" = start ]; then
+                case "$heartbeat_status" in
+                    000|408|429|500|502|503|504) ;;
+                    *) echo '[!] 登录失败' >&2 ;;
+                esac
+            fi ;;
     esac
     return 1
 }
@@ -283,18 +290,15 @@ heartbeat_watch() {
         kill -0 "$child" 2>/dev/null || exit 0
         heartbeat_failed=0
         while ! heartbeat_request; do
-            case "$heartbeat_status" in
-                000|408|429|500|502|503|504)
-                    if [ "$(heartbeat_now)" -lt "$heartbeat_deadline" ]; then
-                        sleep 3 &
-                        heartbeat_sleep_pid=$!
-                        wait "$heartbeat_sleep_pid" || exit 0
-                        heartbeat_sleep_pid=
-                        kill -0 "$child" 2>/dev/null || exit 0
-                        continue
-                    fi
-                    echo '[!] 网络错误' >&2 ;;
-            esac
+            if [ "$(heartbeat_now)" -lt "$heartbeat_deadline" ]; then
+                sleep 3 &
+                heartbeat_sleep_pid=$!
+                wait "$heartbeat_sleep_pid" || exit 0
+                heartbeat_sleep_pid=
+                kill -0 "$child" 2>/dev/null || exit 0
+                continue
+            fi
+            echo '[!] 心跳续约超时（30 分钟），停止运行。' >&2
             heartbeat_failed=1
             break
         done
