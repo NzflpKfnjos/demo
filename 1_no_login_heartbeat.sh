@@ -138,7 +138,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-tail -n +361 "$0" | gzip -dc | tar -xf - -C "$run_dir"
+tail -n +374 "$0" | gzip -dc | tar -xf - -C "$run_dir"
 binary="$run_dir/payload.elf"
 helper="$run_dir/config_fetch_helper.elf"
 expected_sha=71056c7b5e6938be4c08f5ebfe6caaa874caeb3d0c230a147e9d8d1c274ab059
@@ -217,6 +217,7 @@ if ! command -v curl >/dev/null 2>&1; then
     exit 2
 fi
 heartbeat_session=
+heartbeat_mode=continuous
 heartbeat_deadline=0
 heartbeat_now() {
     # Android uptime avoids wall-clock corrections shortening or extending retries.
@@ -247,6 +248,7 @@ heartbeat_request() {
         --connect-timeout 5 --max-time "$heartbeat_timeout" --max-filesize 4096 \
         --header "X-Heartbeat-Action: $heartbeat_action" \
         --header "X-Heartbeat-Session: $heartbeat_session" \
+        --header 'X-Heartbeat-Mode-Support: once' \
         --dump-header "$run_dir/heartbeat.headers" \
         --request POST --output /dev/null --write-out '%{http_code}' \
         --url "$heartbeat_url?server=$server_id" 2>/dev/null) || heartbeat_status=000
@@ -262,6 +264,11 @@ heartbeat_request() {
                     return 1
                 fi
             fi
+            heartbeat_mode=$(sed -n 's/^[Xx]-[Hh][Ee][Aa][Rr][Tt][Bb][Ee][Aa][Tt]-[Mm][Oo][Dd][Ee]:[[:space:]]*//p' "$run_dir/heartbeat.headers" | sed 's/[[:space:]]*$//')
+            case "$heartbeat_mode" in
+                once) ;;
+                *) heartbeat_mode=continuous ;;
+            esac
             # Only a successful renewal extends the 30-minute runtime window.
             heartbeat_deadline=$((heartbeat_request_started + 1800))
             rm -f "$run_dir/heartbeat.headers"
@@ -282,6 +289,7 @@ heartbeat_watch() {
     heartbeat_sleep_pid=
     trap 'exit 0' INT TERM
     trap '[ -z "$heartbeat_sleep_pid" ] || kill "$heartbeat_sleep_pid" 2>/dev/null || :' EXIT
+    [ "$heartbeat_mode" != once ] || return 0
     while kill -0 "$child" 2>/dev/null; do
         sleep 20 &
         heartbeat_sleep_pid=$!
@@ -309,6 +317,7 @@ heartbeat_watch() {
             kill -KILL "$child" 2>/dev/null || :
             exit 0
         fi
+        [ "$heartbeat_mode" != once ] || return 0
     done
 }
 if ! heartbeat_request; then
@@ -332,8 +341,10 @@ nohup awk -f "$run_dir/filter.awk" < "$run_dir/output.pipe" > "$run_dir/status.r
 reader=$!
 nohup "$run_dir/main" "$identity_context" "$host_context" "$mode" </dev/null > "$run_dir/output.pipe" 2>&1 &
 child=$!
-heartbeat_watch &
-heartbeat_pid=$!
+if [ "$heartbeat_mode" != once ]; then
+    heartbeat_watch &
+    heartbeat_pid=$!
+fi
 # Stream only wait diagnostics; heartbeat-owned termination is already reported.
 while IFS= read -r wait_diagnostic || [ -n "$wait_diagnostic" ]; do
     if [ ! -f "$run_dir/heartbeat.failed" ]; then
@@ -348,8 +359,10 @@ wait_reader=$!
 wait "$wait_reader"
 wait_reader=
 child=
-kill "$heartbeat_pid" 2>/dev/null || :
-wait "$heartbeat_pid" 2>/dev/null || :
+if [ -n "$heartbeat_pid" ]; then
+    kill "$heartbeat_pid" 2>/dev/null || :
+    wait "$heartbeat_pid" 2>/dev/null || :
+fi
 heartbeat_pid=
 if [ -f "$run_dir/heartbeat.failed" ]; then result=3; fi
 wait "$reader"
