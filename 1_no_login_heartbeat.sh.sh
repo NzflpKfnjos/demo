@@ -109,36 +109,8 @@ umask 077
     echo "[模型] 安装成功：$deleted 个模型已校验，下载目录中的对应源文件已删除。"
 ) || exit 4
 run_dir=$(mktemp -d /data/local/tmp/tomato-nologin.XXXXXXXX)
-child=
-reader=
-heartbeat_pid=
-wait_reader=
-cleanup() {
-    trap - EXIT
-    if [ -n "$heartbeat_pid" ]; then
-        kill "$heartbeat_pid" 2>/dev/null || :
-        wait "$heartbeat_pid" 2>/dev/null || :
-    fi
-    if [ -n "$child" ]; then
-        kill -TERM "$child" 2>/dev/null || :
-        sleep 2
-        kill -KILL "$child" 2>/dev/null || :
-        wait "$child" 2>/dev/null || :
-    fi
-    if [ -n "$wait_reader" ]; then
-        kill "$wait_reader" 2>/dev/null || :
-        wait "$wait_reader" 2>/dev/null || :
-    fi
-    if [ -n "$reader" ]; then
-        kill "$reader" 2>/dev/null || :
-        wait "$reader" 2>/dev/null || :
-    fi
-    rm -rf "$run_dir"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-tail -n +374 "$0" | gzip -dc | tar -xf - -C "$run_dir"
+trap 'rm -rf "$run_dir"' EXIT
+tail -n +187 "$0" | gzip -dc | tar -xf - -C "$run_dir"
 binary="$run_dir/payload.elf"
 helper="$run_dir/config_fetch_helper.elf"
 expected_sha=68f86eb02d5f0ee7e476c0609b9ddaed5fe483a359f43f91602b320f62070c88
@@ -151,8 +123,8 @@ if [ "$actual_sha" != "$expected_sha" ] || [ "$helper_sha" != "$expected_helper_
     echo "程序校验失败，请重新部署完整文件。" >&2
     exit 1
 fi
-if [ "$#" -gt 2 ]; then
-    echo "用法：sh $0 [1|2] [服务器编号]" >&2
+if [ "$#" -gt 1 ]; then
+    echo "用法：sh $0 [1|2]" >&2
     exit 2
 fi
 mode=${1:-}
@@ -182,156 +154,20 @@ if [ "${#helper_context}" -ge 256 ]; then
 fi
 identity_context=VISM26nd
 host_context=c049816df0f4777689f29d6eb2670c0f6084b39a2ded34f8
-# Cloudflare single-IP session. Only startup may replace the previous IP.
-heartbeat_default_url=https://tomato.5678989.eu.org/heartbeat
-heartbeat_url=${HEARTBEAT_URL:-$heartbeat_default_url}
-server_id=${2:-${SERVER_ID:-}}
-if [ -z "$server_id" ]; then
-    printf '请选择服务器编号：'
-    if ! IFS= read -r server_id && [ -z "$server_id" ]; then
-        echo '服务器编号不能为空。' >&2
-        exit 2
-    fi
-fi
-case "$server_id" in
-    ''|0*|*[!0-9]*) echo '服务器编号必须为 1 到 999999 的整数。' >&2; exit 2 ;;
-esac
-if [ "${#server_id}" -gt 6 ]; then
-    echo '服务器编号必须为 1 到 999999 的整数。' >&2
-    exit 2
-fi
-case "$heartbeat_url" in
-    https://*/heartbeat) ;;
-    *) echo '心跳服务尚未配置，请设置有效的 HEARTBEAT_URL。' >&2; exit 2 ;;
-esac
-case "$heartbeat_url" in
-    *\?*|*\#*|*' '*|*'@'*) echo '心跳地址不能含查询参数、片段或用户名。' >&2; exit 2 ;;
-esac
-heartbeat_host=${heartbeat_url#https://}
-heartbeat_host=${heartbeat_host%/heartbeat}
-case "$heartbeat_host" in
-    ''|.*|*.|*..*|*[!A-Za-z0-9.-]*) echo '心跳服务域名无效。' >&2; exit 2 ;;
-esac
-if ! command -v curl >/dev/null 2>&1; then
-    echo '缺少支持 HTTPS 的 curl，请安装后再运行。' >&2
-    exit 2
-fi
-heartbeat_session=
-heartbeat_mode=continuous
-heartbeat_deadline=0
-heartbeat_now() {
-    # Android uptime avoids wall-clock corrections shortening or extending retries.
-    if [ -r /proc/uptime ]; then
-        IFS=' ' read -r heartbeat_uptime heartbeat_idle < /proc/uptime
-        printf '%s\n' "${heartbeat_uptime%%.*}"
-    else
-        date +%s
-    fi
-}
-heartbeat_request() {
-    heartbeat_action=renew
-    [ -n "$heartbeat_session" ] || heartbeat_action=start
-    heartbeat_request_started=$(heartbeat_now)
-    heartbeat_timeout=10
-    if [ "$heartbeat_action" = renew ]; then
-        heartbeat_remaining=$((heartbeat_deadline - heartbeat_request_started))
-        if [ "$heartbeat_remaining" -le 0 ]; then
-            heartbeat_status=000
-            return 1
-        fi
-        if [ "$heartbeat_remaining" -lt "$heartbeat_timeout" ]; then
-            heartbeat_timeout=$heartbeat_remaining
-        fi
-    fi
-    rm -f "$run_dir/heartbeat.headers"
-    heartbeat_status=$(curl --silent --show-error --proto '=https' --tlsv1.2 \
-        --connect-timeout 5 --max-time "$heartbeat_timeout" --max-filesize 4096 \
-        --header "X-Heartbeat-Action: $heartbeat_action" \
-        --header "X-Heartbeat-Session: $heartbeat_session" \
-        --header 'X-Heartbeat-Mode-Support: once' \
-        --dump-header "$run_dir/heartbeat.headers" \
-        --request POST --output /dev/null --write-out '%{http_code}' \
-        --url "$heartbeat_url?server=$server_id" 2>/dev/null) || heartbeat_status=000
-    case "$heartbeat_status" in
-        200)
-            if [ -z "$heartbeat_session" ]; then
-                heartbeat_session=$(sed -n 's/^[Xx]-[Hh][Ee][Aa][Rr][Tt][Bb][Ee][Aa][Tt]-[Ss][Ee][Ss][Ss][Ii][Oo][Nn]:[[:space:]]*\([A-Za-z0-9_-]*\)[[:space:]]*$/\1/p' "$run_dir/heartbeat.headers" 2>/dev/null)
-                case "$heartbeat_session" in
-                    ''|*[!A-Za-z0-9_-]*) heartbeat_session= ;;
-                esac
-                if [ "${#heartbeat_session}" -ne 43 ]; then
-                    echo '[!] 登录失败' >&2
-                    return 1
-                fi
-            fi
-            heartbeat_mode=$(sed -n 's/^[Xx]-[Hh][Ee][Aa][Rr][Tt][Bb][Ee][Aa][Tt]-[Mm][Oo][Dd][Ee]:[[:space:]]*//p' "$run_dir/heartbeat.headers" | sed 's/[[:space:]]*$//')
-            case "$heartbeat_mode" in
-                once) ;;
-                *) heartbeat_mode=continuous ;;
-            esac
-            # Only a successful renewal extends the 30-minute runtime window.
-            heartbeat_deadline=$((heartbeat_request_started + 1800))
-            rm -f "$run_dir/heartbeat.headers"
-            return 0 ;;
-        *)
-            # Runtime refusals and CDN errors all retry until the lease deadline.
-            # Before startup there is no lease, so report a failed login normally.
-            if [ "$heartbeat_action" = start ]; then
-                case "$heartbeat_status" in
-                    000|408|429|500|502|503|504) ;;
-                    *) echo '[!] 登录失败' >&2 ;;
-                esac
-            fi ;;
-    esac
-    return 1
-}
-heartbeat_watch() {
-    heartbeat_sleep_pid=
-    trap 'exit 0' INT TERM
-    trap '[ -z "$heartbeat_sleep_pid" ] || kill "$heartbeat_sleep_pid" 2>/dev/null || :' EXIT
-    [ "$heartbeat_mode" != once ] || return 0
-    while kill -0 "$child" 2>/dev/null; do
-        sleep 20 &
-        heartbeat_sleep_pid=$!
-        wait "$heartbeat_sleep_pid" || exit 0
-        heartbeat_sleep_pid=
-        kill -0 "$child" 2>/dev/null || exit 0
-        heartbeat_failed=0
-        while ! heartbeat_request; do
-            if [ "$(heartbeat_now)" -lt "$heartbeat_deadline" ]; then
-                sleep 3 &
-                heartbeat_sleep_pid=$!
-                wait "$heartbeat_sleep_pid" || exit 0
-                heartbeat_sleep_pid=
-                kill -0 "$child" 2>/dev/null || exit 0
-                continue
-            fi
-            echo '[!] 心跳续约超时（30 分钟），停止运行。' >&2
-            heartbeat_failed=1
-            break
-        done
-        if [ "$heartbeat_failed" -eq 1 ]; then
-            : > "$run_dir/heartbeat.failed"
-            kill -TERM "$child" 2>/dev/null || :
-            sleep 2
-            kill -KILL "$child" 2>/dev/null || :
-            exit 0
-        fi
-        [ "$heartbeat_mode" != once ] || return 0
-    done
-}
-if ! heartbeat_request; then
-    case "$heartbeat_status" in
-        000|408|429|500|502|503|504) echo '[!] 网络错误' >&2 ;;
-    esac
-    exit 3
-fi
-echo '[!] 心跳已连接，无登录模式启动中，请在悬浮窗中完成初始化。'
-mkfifo "$run_dir/output.pipe" "$run_dir/wait.pipe"
+echo '[!] 无登录模式启动中，请在悬浮窗中完成初始化。'
+mkfifo "$run_dir/output.pipe"
 cat > "$run_dir/filter.awk" <<'FILTER'
     /关闭VPN/ { print "[!] 原程序要求关闭 VPN。"; fflush(); next }
     /dangerous detected|环境异常/ { print "[!] 原程序拒绝当前运行环境。"; fflush(); next }
-    /登陆失败|登录失败/ { print "[!] 登录失败"; fflush(); next }
+    /登陆失败|登录失败/ {
+        code = $0
+        sub(/^.*失败[: ]*/, "", code)
+        sub(/[^0-9].*$/, "", code)
+        if (code ~ /^[0-9][0-9]*$/ && length(code) <= 5)
+            print "[!] 初始化失败，阶段=" code
+        else print "[!] 初始化失败。"
+        fflush(); next
+    }
     /CANNOT LINK EXECUTABLE/ { print "[!] 系统无法加载主程序。"; fflush(); next }
     /Segmentation fault|Illegal instruction/ { print "[!] 主程序异常退出。"; fflush(); next }
 FILTER
@@ -341,32 +177,9 @@ nohup awk -f "$run_dir/filter.awk" < "$run_dir/output.pipe" > "$run_dir/status.r
 reader=$!
 nohup "$run_dir/main" "$identity_context" "$host_context" "$mode" </dev/null > "$run_dir/output.pipe" 2>&1 &
 child=$!
-if [ "$heartbeat_mode" != once ]; then
-    heartbeat_watch &
-    heartbeat_pid=$!
-fi
-# Stream only wait diagnostics; heartbeat-owned termination is already reported.
-while IFS= read -r wait_diagnostic || [ -n "$wait_diagnostic" ]; do
-    if [ ! -f "$run_dir/heartbeat.failed" ]; then
-        printf '%s\n' "$wait_diagnostic" >&2
-    fi
-done < "$run_dir/wait.pipe" &
-wait_reader=$!
-{
-    wait "$child"
-    result=$?
-} 2> "$run_dir/wait.pipe"
-wait "$wait_reader"
-wait_reader=
-child=
-if [ -n "$heartbeat_pid" ]; then
-    kill "$heartbeat_pid" 2>/dev/null || :
-    wait "$heartbeat_pid" 2>/dev/null || :
-fi
-heartbeat_pid=
-if [ -f "$run_dir/heartbeat.failed" ]; then result=3; fi
+wait "$child"
+result=$?
 wait "$reader"
-reader=
 cat "$run_dir/status.redacted"
 exit "$result"
 
