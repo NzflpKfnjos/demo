@@ -1,1 +1,4 @@
 .DS_Store
+
+# large model binaries (not tracked)
+models/
